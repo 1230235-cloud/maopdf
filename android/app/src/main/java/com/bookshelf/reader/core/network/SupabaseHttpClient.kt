@@ -164,7 +164,8 @@ data class DriveSyncResultDto(
     val ok: Boolean = true,
     val scanned: Int = 0,
     val ingested: Int = 0,
-    @SerialName("moved_saga") val movedSaga: Int = 0
+    @SerialName("moved_saga") val movedSaga: Int = 0,
+    val removed: Int = 0
 )
 
 @Serializable

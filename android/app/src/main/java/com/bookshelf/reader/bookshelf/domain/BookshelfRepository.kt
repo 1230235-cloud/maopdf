@@ -31,5 +31,6 @@ data class FileResult(
 data class DriveSyncSummary(
     val scanned: Int,
     val ingested: Int,
-    val movedSaga: Int
+    val movedSaga: Int,
+    val removed: Int
 )

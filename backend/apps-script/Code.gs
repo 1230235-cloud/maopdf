@@ -161,6 +161,22 @@ function syncDriveFolderInternal_(forceCheck) {
     Utilities.sleep(300);
   }
 
+  // Prune books that were removed or trashed from Google Drive
+  const discoveredDriveIds = new Set();
+  for (let i = 0; i < discovery.pdfEntries.length; i++) {
+    discoveredDriveIds.add(discovery.pdfEntries[i].file.getId());
+  }
+  const removedDriveIds = [];
+  existingByDriveId.forEach(function (_, driveId) {
+    if (!discoveredDriveIds.has(driveId)) {
+      removedDriveIds.push(driveId);
+    }
+  });
+  let removedCount = 0;
+  if (removedDriveIds.length > 0) {
+    removedCount = deleteBooksByDriveIds_(removedDriveIds, config);
+  }
+
   let apkSyncedCount = 0;
   if (discovery.updateFolders.length > 0) {
     apkSyncedCount = syncApkUpdateFolders_(discovery.updateFolders, config);
@@ -169,10 +185,11 @@ function syncDriveFolderInternal_(forceCheck) {
   props.setProperty('LAST_SYNC_SIGNATURE', currentSignature);
 
   Logger.log(
-    'Sync complete. Scanned: %s PDF(s), Newly ingested: %s, Saga updated: %s, APK releases synced: %s.',
+    'Sync complete. Scanned: %s PDF(s), Newly ingested: %s, Saga updated: %s, Removed: %s, APK releases synced: %s.',
     scannedCount,
     ingestedCount,
     movedSagaCount,
+    removedCount,
     apkSyncedCount
   );
 }
@@ -917,4 +934,25 @@ function jsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON
   );
+}
+
+function deleteBooksByDriveIds_(driveIds, config) {
+  let deleted = 0;
+  for (let i = 0; i < driveIds.length; i += 50) {
+    const chunk = driveIds.slice(i, i + 50);
+    const inList = chunk.map(function (id) { return '"' + String(id).replace(/"/g, '') + '"'; }).join(',');
+    const url = config.supabaseUrl + '/rest/v1/books?drive_file_id=in.(' + encodeURIComponent(inList) + ')';
+    const res = UrlFetchApp.fetch(url, {
+      method: 'delete',
+      headers: buildSupabaseHeaders_(config.supabaseKey, {
+        Prefer: 'return=minimal'
+      }),
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) {
+      throw new Error('Failed to prune removed books (HTTP ' + res.getResponseCode() + '): ' + res.getContentText());
+    }
+    deleted += chunk.length;
+  }
+  return deleted;
 }

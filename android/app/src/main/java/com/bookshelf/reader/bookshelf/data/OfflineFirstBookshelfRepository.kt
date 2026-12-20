@@ -99,7 +99,8 @@ class OfflineFirstBookshelfRepository(
         DriveSyncSummary(
             scanned = res.scanned,
             ingested = res.ingested,
-            movedSaga = res.movedSaga
+            movedSaga = res.movedSaga,
+            removed = res.removed
         )
     }
 
@@ -147,7 +148,11 @@ class OfflineFirstBookshelfRepository(
                 seriesIndex = dto.seriesIndex
             )
         }
-        bookDao.mergeRemoteCatalog(remoteBooks)
+        val removedBooks = bookDao.mergeRemoteCatalog(remoteBooks)
+        removedBooks.forEach { removed ->
+            removed.localFilePath?.let { path -> runCatching { File(path).delete() } }
+            runCatching { File(context.cacheDir, "covers/${removed.id}.jpg").delete() }
+        }
 
         // 3. Pull remote reading progress
         val remoteProgress = api.fetchReadingProgress(token).map { dto ->

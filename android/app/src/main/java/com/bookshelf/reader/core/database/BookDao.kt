@@ -21,14 +21,28 @@ interface BookDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBooks(books: List<BookEntity>)
 
+    @Query("DELETE FROM books WHERE id IN (:bookIds)")
+    suspend fun deleteBooksByIds(bookIds: List<String>)
+
     @Transaction
-    suspend fun mergeRemoteCatalog(remoteBooks: List<BookEntity>) {
-        val existingById = getAllBooksSnapshot().associateBy { it.id }
+    suspend fun mergeRemoteCatalog(remoteBooks: List<BookEntity>): List<BookEntity> {
+        val existingList = getAllBooksSnapshot()
+        val existingById = existingList.associateBy { it.id }
+        val remoteIds = remoteBooks.mapTo(HashSet()) { it.id }
+        val removedBooks = existingList.filter { it.id !in remoteIds }
+
+        if (removedBooks.isNotEmpty()) {
+            deleteBooksByIds(removedBooks.map { it.id })
+        }
+
         val merged = remoteBooks.map { incoming ->
             val currentLocalPath = existingById[incoming.id]?.localFilePath
             incoming.copy(localFilePath = currentLocalPath)
         }
-        insertBooks(merged)
+        if (merged.isNotEmpty()) {
+            insertBooks(merged)
+        }
+        return removedBooks
     }
 
     @Query("UPDATE books SET localFilePath = :localPath WHERE id = :bookId")

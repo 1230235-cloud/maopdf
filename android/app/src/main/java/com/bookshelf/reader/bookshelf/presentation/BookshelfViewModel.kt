@@ -166,9 +166,9 @@ class BookshelfViewModel(
                     return@launch
                 }
 
-            // 2. Automatic silent Drive scan in background for newly uploaded PDFs
+            // 2. Automatic silent Drive scan in background for newly uploaded or removed PDFs
             repository.syncDriveNow().onSuccess { summary ->
-                if (summary.ingested > 0 || summary.movedSaga > 0) {
+                if (summary.ingested > 0 || summary.movedSaga > 0 || summary.removed > 0) {
                     repository.syncWithCloud(userId).onSuccess { freshStreak ->
                         streakManager.updateCachedStreak(freshStreak)
                         transient.update { it.copy(streak = freshStreak) }
@@ -189,17 +189,19 @@ class BookshelfViewModel(
             repository.syncWithCloud(userId)
                 .onSuccess { streak ->
                     streakManager.updateCachedStreak(streak)
-                    val feedback = when {
-                        driveSummary == null ->
-                            "Catalog synced (Drive scan unavailable: ${driveResult.exceptionOrNull()?.message ?: "redeploy download-book"})"
-                        driveSummary.ingested > 0 && driveSummary.movedSaga > 0 ->
-                            "Synced Drive: ${driveSummary.ingested} new book(s), ${driveSummary.movedSaga} saga(s) updated"
-                        driveSummary.ingested > 0 ->
-                            "Synced Drive: ${driveSummary.ingested} new book(s) added"
-                        driveSummary.movedSaga > 0 ->
-                            "Synced Drive: ${driveSummary.movedSaga} saga(s) updated"
-                        else ->
+                    val feedback = if (driveSummary == null) {
+                        "Catalog synced (Drive scan unavailable: ${driveResult.exceptionOrNull()?.message ?: "redeploy download-book"})"
+                    } else {
+                        val changes = buildList {
+                            if (driveSummary.ingested > 0) add("${driveSummary.ingested} added")
+                            if (driveSummary.removed > 0) add("${driveSummary.removed} removed")
+                            if (driveSummary.movedSaga > 0) add("${driveSummary.movedSaga} saga(s) updated")
+                        }
+                        if (changes.isEmpty()) {
                             "Library is up to date (${driveSummary.scanned} PDFs in Drive)"
+                        } else {
+                            "Synced Drive: ${changes.joinToString(", ")}"
+                        }
                     }
                     transient.update {
                         it.copy(isSyncing = false, streak = streak, syncMessage = feedback)

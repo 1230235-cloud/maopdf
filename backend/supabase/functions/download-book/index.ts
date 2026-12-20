@@ -290,7 +290,7 @@ async function syncDriveFolderDirect(
   driveAccessToken: string,
   supabaseUrl: string,
   serviceRoleKey: string,
-): Promise<{ scanned: number; ingested: number; moved_saga: number }> {
+): Promise<{ scanned: number; ingested: number; moved_saga: number; removed: number }> {
   const discovered: Array<{ id: string; name: string; size: number | null; seriesName: string | null }> = [];
   const visitedFolders = new Set<string>();
 
@@ -415,10 +415,35 @@ async function syncDriveFolderDirect(
     ingested = payloads.length;
   }
 
+  // Prune books that were removed or trashed from Google Drive
+  const discoveredIds = new Set(discovered.map((d) => d.id));
+  const removedDriveIds = existingRows
+    .filter((row) => !discoveredIds.has(row.drive_file_id))
+    .map((row) => row.drive_file_id);
+
+  let removed = 0;
+  for (let i = 0; i < removedDriveIds.length; i += 50) {
+    const chunk = removedDriveIds.slice(i, i + 50);
+    const inList = chunk.map((id) => `"${id.replace(/"/g, "")}"`).join(",");
+    const delRes = await fetch(
+      `${supabaseUrl}/rest/v1/books?drive_file_id=in.(${encodeURIComponent(inList)})`,
+      {
+        method: "DELETE",
+        headers: { ...serviceHeaders, Prefer: "return=minimal" },
+      },
+    );
+    if (!delRes.ok) {
+      const errText = await delRes.text().catch(() => "");
+      throw new Error(`Failed to prune deleted books (${delRes.status}): ${errText}`);
+    }
+    removed += chunk.length;
+  }
+
   return {
     scanned: discovered.length,
     ingested,
     moved_saga: movedSaga,
+    removed,
   };
 }
 
