@@ -21,8 +21,8 @@ fun sanitizeBuildConfigString(raw: String): String =
 val supabaseUrl = localProps.getProperty("SUPABASE_URL", "https://ospulpefcwbovfhmuwla.supabase.co")
 val supabaseAnonKey = localProps.getProperty("SUPABASE_ANON_KEY", "")
 
-// Change only appVersionName when publishing an update (e.g. "1.0.3" -> versionCode 10003)
-val appVersionName = "1.0.3"
+// Change only appVersionName when publishing an update (e.g. "1.0.4" -> versionCode 10004)
+val appVersionName = "1.0.4"
 
 fun computeSemverCode(version: String): Int {
     val parts = version.trim().removePrefix("v").split(".")
