@@ -9,6 +9,7 @@ import com.bookshelf.reader.auth.domain.AuthRepository
 import com.bookshelf.reader.bookshelf.domain.AdminAccountSummary
 import com.bookshelf.reader.bookshelf.domain.AdminBookMetadataDraft
 import com.bookshelf.reader.bookshelf.domain.BookshelfRepository
+import com.bookshelf.reader.bookshelf.domain.DriveSyncSummary
 import com.bookshelf.reader.bookshelf.domain.FileResult
 import com.bookshelf.reader.bookshelf.domain.ShelfBook
 import com.bookshelf.reader.bookshelf.domain.ShelfSortMode
@@ -89,6 +90,17 @@ class OfflineFirstBookshelfRepository(
         context.shelfPrefs.edit { prefs ->
             prefs[keySortMode] = mode.name
         }
+    }
+
+    override suspend fun syncDriveNow(): Result<DriveSyncSummary> = runCatching {
+        val token = authRepository.getValidAccessToken()
+            ?: throw IllegalStateException("Session expired. Please sign in again.")
+        val res = api.triggerDriveSync(token)
+        DriveSyncSummary(
+            scanned = res.scanned,
+            ingested = res.ingested,
+            movedSaga = res.movedSaga
+        )
     }
 
     override suspend fun syncWithCloud(userId: String): Result<StreakBadge> = runCatching {

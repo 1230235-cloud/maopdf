@@ -27,6 +27,19 @@ interface BookRecord {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const DEFAULT_DRIVE_FOLDER_ID = "1IUmWcciYOLpWvs6cIvE-sjXNmxAAFVqQ";
+
+const SPINE_PALETTES = [
+  { texture: "leather", base_color_hex: "#4A1C1C", foil_color_hex: "#D4AF37", band_style: "classic_ribbed" },
+  { texture: "leather", base_color_hex: "#1B3B2B", foil_color_hex: "#E5C158", band_style: "classic_ribbed" },
+  { texture: "leather", base_color_hex: "#1C2A44", foil_color_hex: "#D8DEE9", band_style: "double_rule" },
+  { texture: "leather", base_color_hex: "#3E2723", foil_color_hex: "#E0C097", band_style: "classic_ribbed" },
+  { texture: "linen", base_color_hex: "#2F3E46", foil_color_hex: "#F4F1DE", band_style: "minimal" },
+  { texture: "linen", base_color_hex: "#5C4033", foil_color_hex: "#F2CC8F", band_style: "double_rule" },
+  { texture: "linen", base_color_hex: "#3D405B", foil_color_hex: "#F4F1DE", band_style: "minimal" },
+  { texture: "aged_paper", base_color_hex: "#6B4F3A", foil_color_hex: "#F5E6CA", band_style: "vintage_frame" },
+];
+
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, range",
@@ -67,9 +80,35 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return jsonError("Invalid or expired user session", 401);
     }
 
-    // 2. Extract and validate book_id (PDF), cover_book_id (Page 1 cover), or release_id (APK update)
+    // 2. Extract and validate action (sync_drive) or file target (book_id, cover_book_id, release_id)
     const target = await extractDownloadTarget(req);
-    if (!target || !UUID_REGEX.test(target.id)) {
+    if (!target) {
+      return jsonError("Valid action, book_id, cover_book_id, or release_id is required", 400);
+    }
+
+    if (target.kind === "sync_drive") {
+      const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim();
+      if (!serviceRoleKey) {
+        return jsonError("SUPABASE_SERVICE_ROLE_KEY is unavailable", 500);
+      }
+      const folderId = normalizeDriveFolderId(
+        Deno.env.get("DRIVE_FOLDER_ID") || DEFAULT_DRIVE_FOLDER_ID,
+      );
+      const serviceAccount = parseServiceAccount(rawServiceAccount);
+      const driveAccessToken = await getGoogleDriveAccessToken(serviceAccount);
+      const summary = await syncDriveFolderDirect(
+        folderId,
+        driveAccessToken,
+        supabaseUrl,
+        serviceRoleKey,
+      );
+      return new Response(JSON.stringify({ ok: true, ...summary }), {
+        status: 200,
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+      });
+    }
+
+    if (!UUID_REGEX.test(target.id)) {
       return jsonError("Valid book_id, cover_book_id, or release_id UUID is required", 400);
     }
 
@@ -189,8 +228,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
 async function extractDownloadTarget(
   req: Request,
-): Promise<{ kind: "book" | "release" | "cover"; id: string } | null> {
+): Promise<{ kind: "book" | "release" | "cover" | "sync_drive"; id: string } | null> {
   const url = new URL(req.url);
+  const queryAction = url.searchParams.get("action")?.trim().toLowerCase();
+  if (queryAction === "sync_drive") {
+    return { kind: "sync_drive", id: "" };
+  }
+
   const queryBookId = url.searchParams.get("book_id");
   if (queryBookId) {
     return { kind: "book", id: queryBookId.trim() };
@@ -208,6 +252,9 @@ async function extractDownloadTarget(
 
   if (req.method === "POST") {
     const body = await req.json().catch(() => null);
+    if (body && typeof body.action === "string" && body.action.trim().toLowerCase() === "sync_drive") {
+      return { kind: "sync_drive", id: "" };
+    }
     if (body && typeof body.book_id === "string") {
       return { kind: "book", id: body.book_id.trim() };
     }
@@ -220,6 +267,353 @@ async function extractDownloadTarget(
   }
 
   return null;
+}
+
+interface DriveItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  shortcutDetails?: { targetId?: string; targetMimeType?: string };
+}
+
+interface ExistingBookRow {
+  drive_file_id: string;
+  file_name: string;
+  series_name: string | null;
+  series_index: number | null;
+  manual_override: boolean | null;
+}
+
+async function syncDriveFolderDirect(
+  rootFolderId: string,
+  driveAccessToken: string,
+  supabaseUrl: string,
+  serviceRoleKey: string,
+): Promise<{ scanned: number; ingested: number; moved_saga: number }> {
+  const discovered: Array<{ id: string; name: string; size: number | null; seriesName: string | null }> = [];
+  const visitedFolders = new Set<string>();
+
+  await collectDrivePdfsRecursive(rootFolderId, null, 0, driveAccessToken, visitedFolders, discovered);
+
+  const serviceHeaders: Record<string, string> = {
+    apikey: serviceRoleKey,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (serviceRoleKey.startsWith("eyJ")) {
+    serviceHeaders["Authorization"] = `Bearer ${serviceRoleKey}`;
+  }
+
+  const existingRes = await fetch(
+    `${supabaseUrl}/rest/v1/books?select=drive_file_id,file_name,series_name,series_index,manual_override&limit=2000`,
+    { headers: serviceHeaders },
+  );
+  if (!existingRes.ok) {
+    throw new Error(`Failed to fetch existing catalog (${existingRes.status})`);
+  }
+
+  const existingRows = (await existingRes.json()) as ExistingBookRow[];
+  const existingByDriveId = new Map<string, ExistingBookRow>();
+  for (const row of existingRows) {
+    existingByDriveId.set(row.drive_file_id, row);
+  }
+
+  let ingested = 0;
+  let movedSaga = 0;
+  const toIngest: Array<{
+    entry: { id: string; name: string; size: number | null; seriesName: string | null };
+    parsed: { title: string; author: string; seriesIndex: number | null };
+    existing?: ExistingBookRow;
+  }> = [];
+
+  for (const entry of discovered) {
+    const parsed = parseBookFileName(entry.name);
+    const detectedSeriesName = entry.seriesName;
+    const detectedSeriesIndex = parsed.seriesIndex;
+    const existing = existingByDriveId.get(entry.id);
+
+    if (existing) {
+      const sameFile = existing.file_name === entry.name;
+      if (existing.manual_override && sameFile) {
+        continue;
+      }
+
+      const existingIdx = existing.series_index === null ? null : Number(existing.series_index);
+      const sameSeries =
+        (existing.series_name || null) === detectedSeriesName && existingIdx === detectedSeriesIndex;
+
+      if (sameFile && sameSeries) {
+        continue;
+      }
+
+      if (sameFile && !existing.manual_override && !sameSeries) {
+        const patchRes = await fetch(
+          `${supabaseUrl}/rest/v1/books?drive_file_id=eq.${encodeURIComponent(entry.id)}`,
+          {
+            method: "PATCH",
+            headers: { ...serviceHeaders, Prefer: "return=minimal" },
+            body: JSON.stringify({
+              series_name: detectedSeriesName,
+              series_index: detectedSeriesName ? detectedSeriesIndex : null,
+            }),
+          },
+        );
+        if (patchRes.ok) {
+          movedSaga++;
+        }
+        continue;
+      }
+    }
+
+    toIngest.push({ entry, parsed, existing });
+  }
+
+  // Upsert newly discovered or renamed PDFs (fast bounded enrichment for up to 5 books at once)
+  const shouldEnrich = toIngest.length <= 5;
+  const payloads = await Promise.all(
+    toIngest.map(async ({ entry, parsed, existing }) => {
+      const enriched = shouldEnrich ? await quickEnrichMetadata(parsed.title, parsed.author) : null;
+      const finalSeriesName =
+        existing && existing.manual_override ? existing.series_name : entry.seriesName;
+      const finalSeriesIndex =
+        existing && existing.manual_override ? existing.series_index : parsed.seriesIndex;
+
+      return {
+        drive_file_id: entry.id,
+        file_name: entry.name,
+        title: parsed.title || enriched?.title || "Untitled Book",
+        author: parsed.author || enriched?.author || "Unknown Author",
+        synopsis: enriched?.synopsis || null,
+        genre: enriched?.genre || "General",
+        published_year: enriched?.publishedYear || null,
+        page_count: enriched?.pageCount || null,
+        cover_url: null,
+        file_size_bytes: entry.size,
+        spine_style: generateSpineStyle(entry.id),
+        series_name: finalSeriesName,
+        series_index: finalSeriesName ? finalSeriesIndex : null,
+        metadata_source: enriched ? "google_books" : "filename",
+        needs_review: !enriched,
+      };
+    }),
+  );
+
+  if (payloads.length > 0) {
+    const upsertRes = await fetch(
+      `${supabaseUrl}/rest/v1/books?on_conflict=drive_file_id`,
+      {
+        method: "POST",
+        headers: { ...serviceHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify(payloads),
+      },
+    );
+    if (!upsertRes.ok) {
+      const errText = await upsertRes.text().catch(() => "");
+      throw new Error(`Failed to upsert synced books (${upsertRes.status}): ${errText}`);
+    }
+    ingested = payloads.length;
+  }
+
+  return {
+    scanned: discovered.length,
+    ingested,
+    moved_saga: movedSaga,
+  };
+}
+
+async function collectDrivePdfsRecursive(
+  folderId: string,
+  currentSeriesName: string | null,
+  depth: number,
+  driveAccessToken: string,
+  visitedFolders: Set<string>,
+  out: Array<{ id: string; name: string; size: number | null; seriesName: string | null }>,
+): Promise<void> {
+  if (depth > 5 || visitedFolders.has(folderId)) return;
+  visitedFolders.add(folderId);
+
+  let pageToken: string | undefined;
+  const subFolders: Array<{ id: string; name: string }> = [];
+
+  do {
+    const params = new URLSearchParams({
+      q: `'${folderId}' in parents and trashed = false`,
+      fields: "nextPageToken,files(id,name,mimeType,size,shortcutDetails(targetId,targetMimeType))",
+      pageSize: "200",
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+    });
+    if (pageToken) {
+      params.set("pageToken", pageToken);
+    }
+
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${driveAccessToken}` },
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`Google Drive list failed (${res.status}): ${detail}`);
+    }
+
+    const data = (await res.json()) as { nextPageToken?: string; files?: DriveItem[] };
+    const items = data.files || [];
+
+    for (const item of items) {
+      if (item.mimeType === "application/vnd.google-apps.folder") {
+        const trimmed = item.name.trim();
+        const lower = trimmed.toLowerCase();
+        if (lower === "_updates" || lower === "_apk" || lower === "updates") {
+          continue;
+        }
+        subFolders.push({ id: item.id, name: trimmed });
+        continue;
+      }
+
+      let fileId = item.id;
+      let mime = item.mimeType;
+      if (mime === "application/vnd.google-apps.shortcut" && item.shortcutDetails?.targetId) {
+        fileId = item.shortcutDetails.targetId;
+        mime = item.shortcutDetails.targetMimeType || mime;
+      }
+
+      const isPdf =
+        mime === "application/pdf" ||
+        mime === "application/x-pdf" ||
+        /\.pdf$/i.test(item.name);
+
+      if (isPdf) {
+        const parsedSize = item.size ? Number(item.size) : null;
+        out.push({
+          id: fileId,
+          name: item.name,
+          size: parsedSize && Number.isFinite(parsedSize) ? parsedSize : null,
+          seriesName: currentSeriesName,
+        });
+      }
+    }
+
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  for (const sub of subFolders) {
+    await collectDrivePdfsRecursive(
+      sub.id,
+      sub.name || currentSeriesName,
+      depth + 1,
+      driveAccessToken,
+      visitedFolders,
+      out,
+    );
+  }
+}
+
+async function quickEnrichMetadata(
+  title: string,
+  author: string,
+): Promise<{
+  title?: string;
+  author?: string;
+  synopsis?: string | null;
+  genre?: string;
+  publishedYear?: number | null;
+  pageCount?: number | null;
+} | null> {
+  try {
+    let query = `intitle:${title}`;
+    if (author) {
+      query += `+inauthor:${author}`;
+    }
+    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(query)}&maxResults=1`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      items?: Array<{
+        volumeInfo?: {
+          title?: string;
+          authors?: string[];
+          description?: string;
+          categories?: string[];
+          publishedDate?: string;
+          pageCount?: number;
+        };
+      }>;
+    };
+    const info = data.items?.[0]?.volumeInfo;
+    if (!info) return null;
+    const yearMatch = (info.publishedDate || "").match(/\b(\d{4})\b/);
+    return {
+      title: info.title,
+      author: Array.isArray(info.authors) && info.authors.length > 0 ? info.authors.join(", ") : undefined,
+      synopsis: info.description ? info.description.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() : null,
+      genre: Array.isArray(info.categories) && info.categories.length > 0 ? info.categories[0] : "General",
+      publishedYear: yearMatch ? parseInt(yearMatch[1], 10) : null,
+      pageCount: info.pageCount && info.pageCount > 0 ? info.pageCount : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDriveFolderId(rawInput: string): string {
+  const cleaned = rawInput.trim();
+  const folderMatch = cleaned.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  if (folderMatch) return folderMatch[1];
+  return cleaned.split("?")[0].split("#")[0].replace(/\/+$/, "");
+}
+
+function parseBookFileName(fileName: string): { title: string; author: string; seriesIndex: number | null } {
+  const withoutExt = fileName.replace(/\.pdf$/i, "").replace(/_/g, " ").replace(/\s+/g, " ").trim();
+  const leadCheck = extractLeadingVolume(withoutExt);
+  const workingText = leadCheck.index !== null ? leadCheck.rest : withoutExt;
+  let seriesIndex = leadCheck.index;
+
+  const parts = workingText.split(/\s+[-–—]\s+/);
+  if (parts.length >= 2) {
+    const title = parts[0].trim();
+    let author = parts.slice(1).join(" - ").trim();
+    if (seriesIndex === null) {
+      const authorVol = extractLeadingVolume(author);
+      if (authorVol.index !== null) {
+        seriesIndex = authorVol.index;
+        author = authorVol.rest;
+      }
+    }
+    return { title: title || "Untitled Book", author, seriesIndex };
+  }
+
+  return { title: workingText || "Untitled Book", author: "", seriesIndex };
+}
+
+function extractLeadingVolume(text: string): { index: number | null; rest: string } {
+  const trimmed = text.trim();
+  const explicitTag = trimmed.match(
+    /^(?:#|vol\.?|volume|tomo|libro|book)\s*(\d{1,3}(?:\.\d{1,2})?)\s*(?:[.)\-–—:]+\s*|\s+)(.+)$/i,
+  );
+  if (explicitTag) {
+    return { index: parseFloat(explicitTag[1]), rest: explicitTag[2].trim() };
+  }
+  const numericPrefix = trimmed.match(/^\[?(\d{1,2}(?:\.\d{1,2})?)\]?\s*[.):\-–—]+\s*(.+)$/);
+  if (numericPrefix) {
+    return { index: parseFloat(numericPrefix[1]), rest: numericPrefix[2].trim() };
+  }
+  return { index: null, rest: trimmed };
+}
+
+function generateSpineStyle(seed: string) {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  const palette = SPINE_PALETTES[Math.abs(hash) % SPINE_PALETTES.length];
+  const heightStep = (Math.abs(hash >> 4) % 9) * 0.015;
+  return {
+    texture: palette.texture,
+    base_color_hex: palette.base_color_hex,
+    foil_color_hex: palette.foil_color_hex,
+    band_style: palette.band_style,
+    height_ratio: Number((0.92 + heightStep).toFixed(3)),
+  };
 }
 
 function parseServiceAccount(raw: string): ServiceAccountCredentials {

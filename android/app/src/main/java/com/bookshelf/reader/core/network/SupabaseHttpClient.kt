@@ -160,6 +160,14 @@ data class DriveUploadedFileDto(
 )
 
 @Serializable
+data class DriveSyncResultDto(
+    val ok: Boolean = true,
+    val scanned: Int = 0,
+    val ingested: Int = 0,
+    @SerialName("moved_saga") val movedSaga: Int = 0
+)
+
+@Serializable
 private data class SupabaseErrorDto(
     val msg: String? = null,
     val message: String? = null,
@@ -330,6 +338,18 @@ class SupabaseHttpClient {
                 .url("${AppConfig.supabaseUrl}/rest/v1/books?select=*&order=title.asc")
                 .applySupabaseHeaders(accessToken)
                 .get()
+                .build()
+
+            executeJson(req)
+        }
+
+    suspend fun triggerDriveSync(accessToken: String): DriveSyncResultDto =
+        withContext(Dispatchers.IO) {
+            ensureConfigured()
+            val req = Request.Builder()
+                .url("${AppConfig.supabaseUrl}/functions/v1/download-book?action=sync_drive")
+                .applySupabaseHeaders(accessToken)
+                .post("{\"action\":\"sync_drive\"}".toRequestBody(jsonMediaType))
                 .build()
 
             executeJson(req)

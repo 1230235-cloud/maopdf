@@ -141,11 +141,12 @@ class BookshelfViewModel(
     )
 
     init {
-        refreshCatalog()
+        initialSyncWithBackgroundDriveScan()
     }
 
-    fun refreshCatalog() {
+    private fun initialSyncWithBackgroundDriveScan() {
         viewModelScope.launch {
+            // 1. Fast initial load from Supabase so the shelf appears immediately
             transient.update { it.copy(isSyncing = true, syncMessage = null) }
             runCatching { streakManager.flushPendingChunks(userId) }
             repository.syncWithCloud(userId)
@@ -153,6 +154,55 @@ class BookshelfViewModel(
                     streakManager.updateCachedStreak(streak)
                     transient.update {
                         it.copy(isSyncing = false, streak = streak, syncMessage = null)
+                    }
+                }
+                .onFailure { err ->
+                    transient.update {
+                        it.copy(
+                            isSyncing = false,
+                            syncMessage = err.message ?: "Offline mode — showing cached library"
+                        )
+                    }
+                    return@launch
+                }
+
+            // 2. Automatic silent Drive scan in background for newly uploaded PDFs
+            repository.syncDriveNow().onSuccess { summary ->
+                if (summary.ingested > 0 || summary.movedSaga > 0) {
+                    repository.syncWithCloud(userId).onSuccess { freshStreak ->
+                        streakManager.updateCachedStreak(freshStreak)
+                        transient.update { it.copy(streak = freshStreak) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshCatalog() {
+        viewModelScope.launch {
+            transient.update { it.copy(isSyncing = true, syncMessage = "Scanning Google Drive…") }
+            runCatching { streakManager.flushPendingChunks(userId) }
+
+            val driveResult = repository.syncDriveNow()
+            val driveSummary = driveResult.getOrNull()
+
+            repository.syncWithCloud(userId)
+                .onSuccess { streak ->
+                    streakManager.updateCachedStreak(streak)
+                    val feedback = when {
+                        driveSummary == null ->
+                            "Catalog synced (Drive scan unavailable: ${driveResult.exceptionOrNull()?.message ?: "redeploy download-book"})"
+                        driveSummary.ingested > 0 && driveSummary.movedSaga > 0 ->
+                            "Synced Drive: ${driveSummary.ingested} new book(s), ${driveSummary.movedSaga} saga(s) updated"
+                        driveSummary.ingested > 0 ->
+                            "Synced Drive: ${driveSummary.ingested} new book(s) added"
+                        driveSummary.movedSaga > 0 ->
+                            "Synced Drive: ${driveSummary.movedSaga} saga(s) updated"
+                        else ->
+                            "Library is up to date (${driveSummary.scanned} PDFs in Drive)"
+                    }
+                    transient.update {
+                        it.copy(isSyncing = false, streak = streak, syncMessage = feedback)
                     }
                 }
                 .onFailure { err ->
