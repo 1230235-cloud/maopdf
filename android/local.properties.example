@@ -1,0 +1,4 @@
+# Copy or merge these entries into your local android/local.properties file.
+# Android Studio automatically populates sdk.dir when opening the project.
+SUPABASE_URL=https://ospulpefcwbovfhmuwla.supabase.co
+SUPABASE_ANON_KEY=paste_your_supabase_anon_or_publishable_key_here

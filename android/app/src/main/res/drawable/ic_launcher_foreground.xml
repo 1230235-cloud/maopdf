@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Three classic vertical book spines resting on a brass/wood shelf -->
+    <path
+        android:fillColor="#8C2F2B"
+        android:pathData="M30,30h12v44h-12z" />
+    <path
+        android:fillColor="#1E4D3B"
+        android:pathData="M45,26h14v48h-14z" />
+    <path
+        android:fillColor="#273B5B"
+        android:pathData="M62,32h13v42h-13z" />
+    <path
+        android:fillColor="#D4AF37"
+        android:pathData="M24,74h60v5h-60z" />
+</vector>

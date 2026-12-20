@@ -1,0 +1,22 @@
+# Secrets & Environment
+.env
+.env.*
+*-service-account*.json
+service-account*.json
+*.keystore
+*.jks
+
+# Supabase local
+backend/supabase/.branches
+backend/supabase/.temp
+
+# Built APKs
+releases/*.apk
+*.apk
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+.idea/
+.DS_Store
