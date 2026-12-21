@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -26,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,6 +61,7 @@ fun AuthScreen(authRepository: AuthRepository) {
     var isLoading by rememberSaveable { mutableStateOf(false) }
     var statusMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var showRecoveryDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingConfirmationEmail by rememberSaveable { mutableStateOf<String?>(null) }
 
     Box(
         modifier = Modifier
@@ -170,6 +173,30 @@ fun AuthScreen(authRepository: AuthRepository) {
                             Text("Forgot password?")
                         }
                     }
+                } else {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MarkEmailRead,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Email confirmation required: after creating your account, open the verification link sent to your inbox (check Spam if needed) before signing in.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
 
                 statusMessage?.let { msg ->
@@ -193,8 +220,9 @@ fun AuthScreen(authRepository: AuthRepository) {
                                 authRepository.signUp(email, password)
                                     .onSuccess { result ->
                                         if (result is AuthResult.ConfirmationRequired) {
+                                            pendingConfirmationEmail = result.email
                                             statusMessage =
-                                                "Check ${result.email} to confirm your account, then sign in."
+                                                "Confirmation link sent to ${result.email}. Verify your email first, then sign in."
                                             isSignUpMode = false
                                         }
                                     }
@@ -248,6 +276,40 @@ fun AuthScreen(authRepository: AuthRepository) {
             onRecoveryEmailSent = { sentEmail ->
                 showRecoveryDialog = false
                 statusMessage = "Password reset link sent to $sentEmail. Open it on this device."
+            }
+        )
+    }
+
+    pendingConfirmationEmail?.let { confirmedEmail ->
+        AlertDialog(
+            onDismissRequest = { pendingConfirmationEmail = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.MarkEmailRead,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    text = "Confirm Your Email",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = "We sent a verification link to $confirmedEmail.\n\n1. Open your email inbox (and check Spam/Junk if you don't see it).\n2. Tap the confirmation link to activate your account.\n3. Return here and sign in.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(onClick = { pendingConfirmationEmail = null }) {
+                    Text("Got it")
+                }
             }
         )
     }
